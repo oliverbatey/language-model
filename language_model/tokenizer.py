@@ -574,8 +574,28 @@ def train_fast(
     pretoken_counts: dict[tuple[int, ...], int],
     vocab_size: int,
     special_tokens: list[str],
+    on_merge: Optional[Callable[[int], None]] = None,
 ) -> tuple[dict[int, bytes], list[tuple[bytes, bytes]]]:
+    """
+    Train BPE merges with linked-list sequences and a max-heap of pair counts.
 
+    Each pre-token is stored as a doubly linked list of symbols, with an index from
+    every adjacent pair to where it occurs. A merge only updates the pairs on either
+    side of each occurrence, and the most frequent pair comes off a max-heap (stale
+    entries are skipped when popped). Produces the same merges as train_slow.
+
+    Args:
+        pretoken_counts: Dictionary mapping pre-token byte tuples to counts,
+            as returned by build_pretoken_counts().
+        vocab_size: Target vocabulary size (must be >= 256 + len(special_tokens)).
+        special_tokens: List of special token strings to include in the vocabulary.
+        on_merge: Optional callback, called after each merge with the number of
+            merges done so far. Used to time training as it progresses.
+
+    Returns:
+        A tuple of (vocab, merges): vocab maps token IDs to bytes, and merges lists
+        the (bytes, bytes) pairs in the order they were merged.
+    """
     reg = TokenSequenceRegister(pretoken_counts, special_tokens)
     new_index = max(reg.vocab.keys()) + 1
 
@@ -624,8 +644,69 @@ def train_fast(
                 reg._push_pair_to_heap((C.symbol_id, Y.symbol_id))
 
         new_index += 1
+        if on_merge is not None:
+            on_merge(len(reg.merges))
 
     return reg.vocab, reg.merges
+
+
+def train_slow(
+    pretoken_counts: dict[tuple[int, ...], int],
+    vocab_size: int,
+    special_tokens: list[str],
+    on_merge: Optional[Callable[[int], None]] = None,
+) -> tuple[dict[int, bytes], list[tuple[bytes, bytes]]]:
+    """
+    Train BPE merges from pre-computed pre-token counts (reference implementation).
+
+    Starting from a base vocabulary of 256 single bytes plus special tokens,
+    iteratively finds the most frequent adjacent byte pair and merges them
+    until the desired vocabulary size is reached. Every merge recounts all pairs
+    and rebuilds the pre-token dictionary, so it is much slower than train_fast;
+    it is kept as a baseline for the tokenizer experiments (restored from 5674524).
+
+    Args:
+        pretoken_counts: Dictionary mapping pre-token byte tuples to counts,
+            as returned by build_pretoken_counts().
+        vocab_size: Target vocabulary size (must be >= 256 + len(special_tokens)).
+        special_tokens: List of special token strings to include in the vocabulary.
+        on_merge: Optional callback, called after each merge with the number of
+            merges done so far. Used to time training as it progresses.
+
+    Returns:
+        A tuple containing:
+        - vocab: Dictionary mapping token IDs to their byte representations.
+        - merges: List of (bytes, bytes) tuples representing each merge operation,
+          where each tuple contains the byte representations of the two tokens
+          that were merged, in the order they were merged.
+    """
+    merges: list[tuple[bytes, bytes]] = []
+    vocab = initialise_vocab(special_tokens)
+    new_index = max(vocab.keys())
+    while len(vocab) < vocab_size:
+        byte_pair_count = defaultdict(int)
+        new_index += 1
+        for k, v in pretoken_counts.items():
+            for j in range(len(k) - 1):
+                pair = (k[j], k[j + 1])
+                byte_pair_count[pair] += v
+        if not byte_pair_count:
+            break  # every pre-token is a single symbol: nothing left to merge (as in train_fast)
+
+        most_frequent_byte_pair = max(
+            # Tie-breaking with the lexographically greatest pair in bytes representation, NOT integer token ID representation.
+            byte_pair_count, key=lambda key: (byte_pair_count[key], vocab[key[0]], vocab[key[1]])
+        )
+        merges.append((vocab[most_frequent_byte_pair[0]], vocab[most_frequent_byte_pair[1]]))
+        vocab[new_index] = (
+            vocab[most_frequent_byte_pair[0]] + vocab[most_frequent_byte_pair[1]]
+        )
+        pretoken_counts = update_pretoken_counts(
+            pretoken_counts, most_frequent_byte_pair, new_index
+        )
+        if on_merge is not None:
+            on_merge(len(merges))
+    return vocab, merges
 
 
 def train_bpe(
