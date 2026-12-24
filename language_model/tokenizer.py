@@ -611,6 +611,61 @@ def build_pretoken_counts(
 
 
 
+class HeapStats:
+    """Per-merge counts of the heap work in train_fast, for experiments.
+
+    Pass an instance as train_fast(heap_stats=...). Afterwards `rows` has one dict per merge:
+      changes       pair-count changes that asked for a heap push (n)
+      unique_pairs  distinct pairs among those changes (u)
+      pushes        entries actually added to the heap
+      pops          entries popped to find the merge's pair: one valid, the rest stale
+      heap_size     heap length after the merge
+    Counting changes wraps the push function, so instrumented runs are slower: don't time them.
+    """
+
+    def __init__(self) -> None:
+        """Start with no merges recorded."""
+        self.rows: list[dict[str, int]] = []
+        self._changes = 0
+        self._pairs: set[tuple[int, int]] = set()
+
+    def counting(self, push: Callable[[tuple[int, int]], None]) -> Callable[[tuple[int, int]], None]:
+        """Wrap a push function so every call is counted as one pair-count change."""
+
+        def counted_push(pair: tuple[int, int]) -> None:
+            """Count the change, then push as before."""
+            self._changes += 1
+            self._pairs.add(pair)
+            push(pair)
+
+        return counted_push
+
+    def end_merge(self, pops: int, pushes: int, heap_size: int) -> None:
+        """Record the merge that just finished and start counting the next one."""
+        self.rows.append({
+            "merges": len(self.rows) + 1,  # merges done so far, as in merge_times_*.csv
+            "changes": self._changes,
+            "unique_pairs": len(self._pairs),
+            "pushes": pushes,
+            "pops": pops,
+            "heap_size": heap_size,
+        })
+        self._changes = 0
+        self._pairs = set()
+
+    def totals(self) -> dict[str, int]:
+        """Sums over all merges, plus the largest heap size seen after a merge."""
+        if not self.rows:
+            raise ValueError("No merges recorded")
+        return {
+            "heap_changes": sum(row["changes"] for row in self.rows),
+            "heap_unique_pairs": sum(row["unique_pairs"] for row in self.rows),
+            "heap_pushes": sum(row["pushes"] for row in self.rows),
+            "heap_pops": sum(row["pops"] for row in self.rows),
+            "heap_peak_size": max(row["heap_size"] for row in self.rows),
+        }
+
+
 def train_fast(
     pretoken_counts: dict[tuple[int, ...], int],
     vocab_size: int,
@@ -618,6 +673,7 @@ def train_fast(
     on_merge: Optional[Callable[[int], None]] = None,
     slotted_nodes: bool = False,
     dedupe_heap_pushes: bool = False,
+    heap_stats: Optional[HeapStats] = None,
 ) -> tuple[dict[int, bytes], list[tuple[bytes, bytes]]]:
     """
     Train BPE merges with linked-list sequences and a max-heap of pair counts.
@@ -640,6 +696,8 @@ def train_fast(
         dedupe_heap_pushes: Push each pair whose count changed once per merge, with
             its final count, instead of once per change. Leaves fewer stale entries
             on the heap.
+        heap_stats: Optional HeapStats that records the heap work done in each merge.
+            Slows training down, so leave it out of timed runs.
 
     Returns:
         A tuple of (vocab, merges): vocab maps token IDs to bytes, and merges lists
@@ -650,9 +708,11 @@ def train_fast(
     new_index = max(reg.vocab.keys()) + 1
 
     while len(reg.vocab) < vocab_size:
+        heap_before_pop = len(reg.pair_count_heap)
         most_frequent_byte_pair = reg.get_max_byte_pair()
         if most_frequent_byte_pair is None:
             break
+        heap_after_pop = len(reg.pair_count_heap)  # only pops happen above, only pushes below
 
         reg.vocab[new_index] = reg.vocab[most_frequent_byte_pair[0]] + reg.vocab[most_frequent_byte_pair[1]]
         reg.cache_tie_break_key(new_index)
@@ -664,6 +724,8 @@ def train_fast(
         # changed pairs are collected here and each is pushed once after the loop.
         changed_pairs: set[tuple[int, int]] = set()
         push = changed_pairs.add if dedupe_heap_pushes else reg._push_pair_to_heap
+        if heap_stats is not None:
+            push = heap_stats.counting(push)
 
         for left_node in occurrences:
             if not TokenSequenceRegister.is_valid_occurrence_handle(left_node, most_frequent_byte_pair):
@@ -702,6 +764,11 @@ def train_fast(
             reg._push_pair_to_heap(pair)
 
         new_index += 1
+        if heap_stats is not None:
+            heap_size = len(reg.pair_count_heap)
+            heap_stats.end_merge(
+                pops=heap_before_pop - heap_after_pop, pushes=heap_size - heap_after_pop, heap_size=heap_size
+            )
         if on_merge is not None:
             on_merge(len(reg.merges))
 

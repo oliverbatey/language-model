@@ -6,6 +6,7 @@ so that peak-memory numbers never carry over from another run. It writes into --
     summary.csv              one row: what ran, corpus stats, stage timings, peak memory,
                              longest token and a hash of the merges
     merge_times_<variant>.csv  (merges, elapsed_s, rss_mb) every --curve-every merges
+    heap_stats_<variant>.csv   with --heap-stats: the heap work in every merge (see below)
     vocab.pkl, merges.pkl    the trained tokenizer
 
 Example, recorded into the lab notebook:
@@ -18,6 +19,11 @@ Example, recorded into the lab notebook:
 The fast trainer has two memory options for ablations, --slots and --dedupe-heap. The
 variant name (fast, fast-slots, fast-dedupe, fast-slots-dedupe) is in the summary and in
 the curve's file name, so use it as the lablog label too.
+
+--heap-stats (fast trainer only) counts, for every merge, the pair-count changes (n), the
+unique pairs changed (u), heap pushes and pops, and the heap's size, and adds the totals to
+the summary. Counting slows training down, so record these runs under their own lablog
+label (e.g. fast-heapstats) and keep them out of timing comparisons.
 
 BPE merges are greedy and deterministic, so the first N merges are the same at any vocab
 size: to time only the start of a long run, use --vocab-size 256 + specials + N.
@@ -38,7 +44,7 @@ from typing import Callable
 
 import psutil
 
-from language_model.tokenizer import build_pretoken_counts, train_fast, train_slow
+from language_model.tokenizer import HeapStats, build_pretoken_counts, train_fast, train_slow
 
 TRAINERS: dict[str, Callable] = {"slow": train_slow, "fast": train_fast}
 MB = 2**20
@@ -174,11 +180,19 @@ def variant_name(args: argparse.Namespace) -> str:
     return "-".join(parts)
 
 
-def trainer_options(args: argparse.Namespace) -> dict:
-    """Keyword arguments for the chosen trainer: the memory options apply to the fast trainer only."""
+def trainer_options(args: argparse.Namespace, heap_stats: HeapStats | None = None) -> dict:
+    """Keyword arguments for the chosen trainer: the memory options and heap stats are fast-only."""
     if args.impl == "fast":
-        return {"slotted_nodes": args.slots, "dedupe_heap_pushes": args.dedupe_heap}
+        return {"slotted_nodes": args.slots, "dedupe_heap_pushes": args.dedupe_heap, "heap_stats": heap_stats}
     return {}
+
+
+def heap_stats_rows(heap_stats: HeapStats) -> list[dict]:
+    """The per-merge heap counts, plus changes per unique changed pair (n/u) for plotting."""
+    return [
+        {**row, "changes_per_pair": round(row["changes"] / row["unique_pairs"], 3) if row["unique_pairs"] else ""}
+        for row in heap_stats.rows
+    ]
 
 
 def write_csv(path: Path, rows: list[dict]) -> None:
@@ -213,6 +227,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--slots", action="store_true", help="fast trainer: build nodes with __slots__")
     parser.add_argument("--dedupe-heap", action="store_true",
                         help="fast trainer: push each changed pair onto the heap once per merge")
+    parser.add_argument("--heap-stats", action="store_true",
+                        help="fast trainer: count heap work per merge (slower; don't time these runs)")
     parser.add_argument("--curve-every", type=int, default=100, help="record time and memory every N merges")
     parser.add_argument("--progress-every", type=int, default=1000, help="print progress every N merges (0: never)")
     args = parser.parse_args(argv)
@@ -223,8 +239,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     minimum = 256 + len(args.special_tokens) + 1
     if args.vocab_size < minimum:
         parser.error(f"--vocab-size must be at least {minimum} (256 bytes + special tokens + one merge)")
-    if args.impl != "fast" and (args.slots or args.dedupe_heap):
-        parser.error("--slots and --dedupe-heap only apply to --impl fast")
+    if args.impl != "fast" and (args.slots or args.dedupe_heap or args.heap_stats):
+        parser.error("--slots, --dedupe-heap and --heap-stats only apply to --impl fast")
     if args.processes < 1 or args.curve_every < 1 or args.progress_every < 0:
         parser.error("--processes and --curve-every must be at least 1, --progress-every at least 0")
     return args
@@ -236,6 +252,7 @@ def run(args: argparse.Namespace) -> dict:
     trainer = TRAINERS[args.impl]
     variant = variant_name(args)
     target_merges = args.vocab_size - 256 - len(args.special_tokens)
+    heap_stats = HeapStats() if args.heap_stats else None
 
     with PeakMemory() as memory:
         rss_start_mb = round(memory.total_rss() / MB, 1)
@@ -252,7 +269,7 @@ def run(args: argparse.Namespace) -> dict:
         clock = MergeClock(args.curve_every, args.progress_every, target_merges)
         start = time.perf_counter()
         vocab, merges = trainer(
-            pretoken_counts, args.vocab_size, args.special_tokens, on_merge=clock, **trainer_options(args)
+            pretoken_counts, args.vocab_size, args.special_tokens, on_merge=clock, **trainer_options(args, heap_stats)
         )
         train_s = time.perf_counter() - start
         clock.finish(len(merges))
@@ -265,6 +282,7 @@ def run(args: argparse.Namespace) -> dict:
         "impl": args.impl,
         "slots": int(args.slots),
         "dedupe_heap": int(args.dedupe_heap),
+        "heap_stats": int(args.heap_stats),
         "dataset": args.name or args.data.stem,
         "data_bytes": args.data.stat().st_size,
         "vocab_size": args.vocab_size,
@@ -280,11 +298,20 @@ def run(args: argparse.Namespace) -> dict:
         "longest_token_bytes": token_bytes,
         "merges_sha256": merges_digest(merges),
     }
+    written = ["summary.csv", f"merge_times_{variant}.csv"]
+    if heap_stats is not None:
+        totals = heap_stats.totals()
+        summary.update(totals)
+        write_csv(args.out / f"heap_stats_{variant}.csv", heap_stats_rows(heap_stats))
+        written.append(f"heap_stats_{variant}.csv")
+        ratio = totals["heap_changes"] / totals["heap_unique_pairs"]
+        print(f"Heap: {totals['heap_changes']:,} changes over {totals['heap_unique_pairs']:,} unique pairs "
+              f"(n/u {ratio:.1f}), {totals['heap_pushes']:,} pushes, {totals['heap_pops']:,} pops", flush=True)
     write_csv(args.out / "summary.csv", [summary])
     write_csv(args.out / f"merge_times_{variant}.csv", clock.rows)
     save_tokenizer(vocab, merges, args.out)
     print(f"Longest token ({token_bytes} bytes): {token}", flush=True)
-    print(f"Wrote {args.out}/summary.csv, merge_times_{variant}.csv, vocab.pkl, merges.pkl", flush=True)
+    print(f"Wrote {args.out}/{', '.join(written)}, vocab.pkl, merges.pkl", flush=True)
     return summary
 
 

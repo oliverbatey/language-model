@@ -8,6 +8,7 @@ import pytest
 from language_model.experiments import bpe_train
 from language_model.tokenizer import (
     BaseTokenNode,
+    HeapStats,
     SlottedTokenNode,
     TokenNode,
     build_pretoken_counts,
@@ -72,6 +73,45 @@ def test_slotted_nodes_have_no_instance_dict():
     assert (slotted.symbol_id, slotted.seq_id, slotted.next, slotted.prev, slotted.alive) == (1, 2, None, None, True)
     with pytest.raises(AttributeError):
         slotted.colour = "red"
+
+
+def train_with_heap_stats(pretoken_counts, dedupe):
+    """Train the fast trainer to a 500 vocab while recording heap stats."""
+    stats = HeapStats()
+    _, merges = train_fast(dict(pretoken_counts), 500, SPECIAL_TOKENS, dedupe_heap_pushes=dedupe, heap_stats=stats)
+    return stats, merges
+
+
+def test_heap_stats_record_every_merge_without_changing_the_merges(pretoken_counts):
+    """Counting is passive: the merges are unchanged, with one row per merge."""
+    _, baseline = train_fast(dict(pretoken_counts), 500, SPECIAL_TOKENS)
+    stats, merges = train_with_heap_stats(pretoken_counts, dedupe=False)
+    assert merges == baseline
+    assert [row["merges"] for row in stats.rows] == list(range(1, len(merges) + 1))
+
+
+def test_heap_stats_counts_are_consistent(pretoken_counts):
+    """Dedupe only defers pushes: the same changes happen, but fewer entries reach the heap."""
+    plain, _ = train_with_heap_stats(pretoken_counts, dedupe=False)
+    deduped, _ = train_with_heap_stats(pretoken_counts, dedupe=True)
+    for p, d in zip(plain.rows, deduped.rows, strict=True):
+        assert (p["changes"], p["unique_pairs"]) == (d["changes"], d["unique_pairs"])
+        assert d["unique_pairs"] <= d["changes"]
+        assert p["pushes"] <= p["changes"] and d["pushes"] <= d["unique_pairs"]
+        assert p["pops"] >= 1 and d["pops"] >= 1  # at least the pair that gets merged
+    assert plain.totals()["heap_pushes"] > deduped.totals()["heap_pushes"]
+    assert plain.totals()["heap_pops"] > deduped.totals()["heap_pops"]
+
+
+def test_heap_stats_totals_add_up_and_need_merges():
+    """totals() sums the rows and takes the largest heap; with no merges it refuses."""
+    stats = HeapStats()
+    with pytest.raises(ValueError):
+        stats.totals()
+    stats.end_merge(pops=2, pushes=5, heap_size=10)
+    stats.end_merge(pops=1, pushes=3, heap_size=8)
+    assert stats.totals() == {"heap_changes": 0, "heap_unique_pairs": 0, "heap_pushes": 8,
+                              "heap_pops": 3, "heap_peak_size": 10}
 
 
 def test_slow_stops_when_nothing_is_left_to_merge():
@@ -142,7 +182,7 @@ def test_script_names_variants_in_summary_and_curve_file(runs):
     assert (baseline["variant"], baseline["slots"], baseline["dedupe_heap"]) == ("fast", "0", "0")
 
 
-@pytest.mark.parametrize("flag", ["--slots", "--dedupe-heap"])
+@pytest.mark.parametrize("flag", ["--slots", "--dedupe-heap", "--heap-stats"])
 def test_script_rejects_memory_options_for_the_slow_trainer(tmp_path, flag):
     """The memory options belong to the fast trainer; asking for them with slow is a usage error."""
     with pytest.raises(SystemExit):
@@ -165,3 +205,17 @@ def test_longest_learned_token_is_reported_as_a_bytes_literal():
     """Odd bytes survive the round trip through the summary CSV."""
     merges = [(b"a", b"b"), (b"\xff\xfe", b" long"), (b"ab", b"c")]
     assert bpe_train.longest_learned_token(merges) == ("b'\\xff\\xfe long'", 7)
+
+
+def test_script_writes_heap_stats(tmp_path):
+    """--heap-stats adds totals to the summary and writes one row per merge, with n/u."""
+    bpe_train.main([
+        "--impl", "fast", "--heap-stats", "--data", str(CORPUS), "--vocab-size", "300", "--out", str(tmp_path),
+        "--processes", "2", "--progress-every", "0",
+    ])
+    (summary,) = read_csv(tmp_path / "summary.csv")
+    assert summary["heap_stats"] == "1"
+    assert int(summary["heap_changes"]) >= int(summary["heap_unique_pairs"]) > 0
+    rows = read_csv(tmp_path / "heap_stats_fast.csv")
+    assert len(rows) == int(summary["merges"])
+    assert all(float(row["changes_per_pair"]) >= 1 for row in rows if row["changes_per_pair"])
