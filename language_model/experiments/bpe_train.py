@@ -5,7 +5,7 @@ so that peak-memory numbers never carry over from another run. It writes into --
 
     summary.csv              one row: what ran, corpus stats, stage timings, peak memory,
                              longest token and a hash of the merges
-    merge_times_<impl>.csv   (merges, elapsed_s, rss_mb) every --curve-every merges
+    merge_times_<variant>.csv  (merges, elapsed_s, rss_mb) every --curve-every merges
     vocab.pkl, merges.pkl    the trained tokenizer
 
 Example, recorded into the lab notebook:
@@ -14,6 +14,10 @@ Example, recorded into the lab notebook:
         --csv runs/ts-fast/summary.csv --file runs/ts-fast/merge_times_fast.csv \\
         -- uv run python -m language_model.experiments.bpe_train --impl fast \\
            --vocab-size 10000 --data data/TinyStoriesV2-GPT4-train.txt --out runs/ts-fast
+
+The fast trainer has two memory options for ablations, --slots and --dedupe-heap. The
+variant name (fast, fast-slots, fast-dedupe, fast-slots-dedupe) is in the summary and in
+the curve's file name, so use it as the lablog label too.
 
 BPE merges are greedy and deterministic, so the first N merges are the same at any vocab
 size: to time only the start of a long run, use --vocab-size 256 + specials + N.
@@ -160,6 +164,23 @@ def merges_digest(merges: list[tuple[bytes, bytes]]) -> str:
     return digest.hexdigest()[:16]
 
 
+def variant_name(args: argparse.Namespace) -> str:
+    """The trainer plus its options, e.g. "fast-slots-dedupe"; used as the run's label and file suffix."""
+    parts = [args.impl]
+    if args.slots:
+        parts.append("slots")
+    if args.dedupe_heap:
+        parts.append("dedupe")
+    return "-".join(parts)
+
+
+def trainer_options(args: argparse.Namespace) -> dict:
+    """Keyword arguments for the chosen trainer: the memory options apply to the fast trainer only."""
+    if args.impl == "fast":
+        return {"slotted_nodes": args.slots, "dedupe_heap_pushes": args.dedupe_heap}
+    return {}
+
+
 def write_csv(path: Path, rows: list[dict]) -> None:
     """Write rows (dicts with the same keys) to a CSV file with a header."""
     if not rows:
@@ -189,6 +210,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--processes", type=int, default=os.cpu_count(), help="pre-tokenization workers (default: all cores)")
     parser.add_argument("--special-token", action="append", dest="special_tokens", metavar="TOKEN",
                         help="special token; repeatable (default: <|endoftext|>)")
+    parser.add_argument("--slots", action="store_true", help="fast trainer: build nodes with __slots__")
+    parser.add_argument("--dedupe-heap", action="store_true",
+                        help="fast trainer: push each changed pair onto the heap once per merge")
     parser.add_argument("--curve-every", type=int, default=100, help="record time and memory every N merges")
     parser.add_argument("--progress-every", type=int, default=1000, help="print progress every N merges (0: never)")
     args = parser.parse_args(argv)
@@ -199,6 +223,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     minimum = 256 + len(args.special_tokens) + 1
     if args.vocab_size < minimum:
         parser.error(f"--vocab-size must be at least {minimum} (256 bytes + special tokens + one merge)")
+    if args.impl != "fast" and (args.slots or args.dedupe_heap):
+        parser.error("--slots and --dedupe-heap only apply to --impl fast")
     if args.processes < 1 or args.curve_every < 1 or args.progress_every < 0:
         parser.error("--processes and --curve-every must be at least 1, --progress-every at least 0")
     return args
@@ -208,6 +234,7 @@ def run(args: argparse.Namespace) -> dict:
     """Pre-tokenize, train, measure and save; return the summary row."""
     args.out.mkdir(parents=True, exist_ok=True)
     trainer = TRAINERS[args.impl]
+    variant = variant_name(args)
     target_merges = args.vocab_size - 256 - len(args.special_tokens)
 
     with PeakMemory() as memory:
@@ -221,10 +248,12 @@ def run(args: argparse.Namespace) -> dict:
         stats = corpus_stats(pretoken_counts)
         print(f"  {pretokenize_s:,.1f}s, {stats['unique_pretokens']:,} unique pre-tokens", flush=True)
 
-        print(f"Training {args.impl} to vocab size {args.vocab_size:,} ({target_merges:,} merges)", flush=True)
+        print(f"Training {variant} to vocab size {args.vocab_size:,} ({target_merges:,} merges)", flush=True)
         clock = MergeClock(args.curve_every, args.progress_every, target_merges)
         start = time.perf_counter()
-        vocab, merges = trainer(pretoken_counts, args.vocab_size, args.special_tokens, on_merge=clock)
+        vocab, merges = trainer(
+            pretoken_counts, args.vocab_size, args.special_tokens, on_merge=clock, **trainer_options(args)
+        )
         train_s = time.perf_counter() - start
         clock.finish(len(merges))
         peak_train_mb = memory.stage_peak_mb()
@@ -232,7 +261,10 @@ def run(args: argparse.Namespace) -> dict:
 
     token, token_bytes = longest_learned_token(merges)
     summary = {
+        "variant": variant,
         "impl": args.impl,
+        "slots": int(args.slots),
+        "dedupe_heap": int(args.dedupe_heap),
         "dataset": args.name or args.data.stem,
         "data_bytes": args.data.stat().st_size,
         "vocab_size": args.vocab_size,
@@ -249,10 +281,10 @@ def run(args: argparse.Namespace) -> dict:
         "merges_sha256": merges_digest(merges),
     }
     write_csv(args.out / "summary.csv", [summary])
-    write_csv(args.out / f"merge_times_{args.impl}.csv", clock.rows)
+    write_csv(args.out / f"merge_times_{variant}.csv", clock.rows)
     save_tokenizer(vocab, merges, args.out)
     print(f"Longest token ({token_bytes} bytes): {token}", flush=True)
-    print(f"Wrote {args.out}/summary.csv, merge_times_{args.impl}.csv, vocab.pkl, merges.pkl", flush=True)
+    print(f"Wrote {args.out}/summary.csv, merge_times_{variant}.csv, vocab.pkl, merges.pkl", flush=True)
     return summary
 
 

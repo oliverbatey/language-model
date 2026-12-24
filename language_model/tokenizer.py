@@ -10,8 +10,16 @@ from typing import BinaryIO, Callable, Iterable, Optional
 
 PAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
 
-class TokenNode:
+class BaseTokenNode:
+    """A symbol in a TokenSequence's doubly linked list. Sentinel nodes have symbol_id None.
+
+    Use TokenNode or SlottedTokenNode; they differ only in how attributes are stored.
+    """
+
+    __slots__ = ()
+
     def __init__(self, symbol_id: int, seq_id: int):
+        """Create an unlinked, alive node for a symbol in sequence seq_id."""
         self.symbol_id = symbol_id  # This is the id of the TokenNode in the vocabulary.
         self.seq_id = seq_id  # An id for the TokenSequence that the TokenNode belongs to.
         self.next = None
@@ -19,11 +27,25 @@ class TokenNode:
         self.alive = True
 
 
+class TokenNode(BaseTokenNode):
+    """A token node that keeps its attributes in a per-instance dictionary (the default)."""
+
+
+class SlottedTokenNode(BaseTokenNode):
+    """A token node with __slots__: the same attributes in fixed fields, about 40 bytes smaller.
+
+    Instances have no __dict__, so attributes not listed here can't be added.
+    """
+
+    __slots__ = ("symbol_id", "seq_id", "next", "prev", "alive")
+
+
 class TokenSequence:
-    def __init__(self, seq_id: int):
-        """Initialise a TokenSequence with sentinel TokenNodes"""
-        self.head: TokenNode = TokenNode(symbol_id=None, seq_id=seq_id)
-        self.tail: TokenNode = TokenNode(symbol_id=None, seq_id=seq_id)
+    def __init__(self, seq_id: int, node_class: type[BaseTokenNode] = TokenNode):
+        """Initialise a TokenSequence with sentinel nodes, building every node from node_class."""
+        self.node_class = node_class
+        self.head: TokenNode = node_class(symbol_id=None, seq_id=seq_id)
+        self.tail: TokenNode = node_class(symbol_id=None, seq_id=seq_id)
         self.head.prev=None
         self.head.next=self.tail
         self.tail.prev=self.head
@@ -78,7 +100,7 @@ class TokenSequence:
         B = A.next
         self._validate_right_node(B)
         Y = B.next
-        C = TokenNode(symbol_id=symbol_id, seq_id=self.seq_id,)
+        C = self.node_class(symbol_id=symbol_id, seq_id=self.seq_id)
         X.next = C
         C.prev = X
         C.next = Y
@@ -88,8 +110,15 @@ class TokenSequence:
         return X, C, Y
 
     @classmethod
-    def from_tokens(cls, seq_id: int, tokens: Iterable[int], node_factory: Callable):
-        sequence = cls(seq_id=seq_id)
+    def from_tokens(
+        cls,
+        seq_id: int,
+        tokens: Iterable[int],
+        node_factory: Callable,
+        node_class: type[BaseTokenNode] = TokenNode,
+    ):
+        """Build a sequence holding tokens, made by node_factory; node_class is used for sentinels and merges."""
+        sequence = cls(seq_id=seq_id, node_class=node_class)
         for token in tokens:
             node = node_factory(symbol_id=token, seq_id=seq_id)
             sequence.insert_at_tail(node)
@@ -108,7 +137,14 @@ class TokenSequence:
 
 
 class TokenSequenceRegister:
-    def __init__(self, pretoken_counts: dict[tuple[int, ...], int], special_tokens: list[str]):
+    def __init__(
+        self,
+        pretoken_counts: dict[tuple[int, ...], int],
+        special_tokens: list[str],
+        node_class: type[BaseTokenNode] = TokenNode,
+    ):
+        """Build linked-list sequences, pair counts, pair occurrences and the pair heap; nodes are node_class."""
+        self.node_class = node_class
         self.pretoken_counts = pretoken_counts
         self.sequence_weights: dict[int, int] = dict()
         self.sequence_tokens: dict[int, TokenSequence] = dict()
@@ -121,13 +157,18 @@ class TokenSequenceRegister:
         self.build_sequence_registry()
 
     def _create_token_node(self, symbol_id: int, seq_id, **kwargs) -> TokenNode:
-        return TokenNode(symbol_id=symbol_id, seq_id=seq_id)
+        """Create one node of the register's node class."""
+        return self.node_class(symbol_id=symbol_id, seq_id=seq_id)
 
     def _build_sequence_registry(self):
+        """Create a linked-list sequence for every unique pre-token, weighted by its count."""
         for seq_id, sequence in enumerate(self.pretoken_counts):
             self.sequence_weights[seq_id] = self.pretoken_counts[sequence]
             self.sequence_tokens[seq_id] = TokenSequence.from_tokens(
-                seq_id=seq_id, tokens=sequence, node_factory=self._create_token_node
+                seq_id=seq_id,
+                tokens=sequence,
+                node_factory=self._create_token_node,
+                node_class=self.node_class,
             )
 
     def _build_pair_counts(self):
@@ -575,6 +616,8 @@ def train_fast(
     vocab_size: int,
     special_tokens: list[str],
     on_merge: Optional[Callable[[int], None]] = None,
+    slotted_nodes: bool = False,
+    dedupe_heap_pushes: bool = False,
 ) -> tuple[dict[int, bytes], list[tuple[bytes, bytes]]]:
     """
     Train BPE merges with linked-list sequences and a max-heap of pair counts.
@@ -582,7 +625,8 @@ def train_fast(
     Each pre-token is stored as a doubly linked list of symbols, with an index from
     every adjacent pair to where it occurs. A merge only updates the pairs on either
     side of each occurrence, and the most frequent pair comes off a max-heap (stale
-    entries are skipped when popped). Produces the same merges as train_slow.
+    entries are skipped when popped). Produces the same merges as train_slow, with
+    or without the two memory options.
 
     Args:
         pretoken_counts: Dictionary mapping pre-token byte tuples to counts,
@@ -591,12 +635,18 @@ def train_fast(
         special_tokens: List of special token strings to include in the vocabulary.
         on_merge: Optional callback, called after each merge with the number of
             merges done so far. Used to time training as it progresses.
+        slotted_nodes: Build the linked lists from SlottedTokenNode (__slots__)
+            instead of TokenNode, which uses about 40 bytes less per node.
+        dedupe_heap_pushes: Push each pair whose count changed once per merge, with
+            its final count, instead of once per change. Leaves fewer stale entries
+            on the heap.
 
     Returns:
         A tuple of (vocab, merges): vocab maps token IDs to bytes, and merges lists
         the (bytes, bytes) pairs in the order they were merged.
     """
-    reg = TokenSequenceRegister(pretoken_counts, special_tokens)
+    node_class = SlottedTokenNode if slotted_nodes else TokenNode
+    reg = TokenSequenceRegister(pretoken_counts, special_tokens, node_class=node_class)
     new_index = max(reg.vocab.keys()) + 1
 
     while len(reg.vocab) < vocab_size:
@@ -609,6 +659,11 @@ def train_fast(
         reg.merges.append((reg.vocab[most_frequent_byte_pair[0]], reg.vocab[most_frequent_byte_pair[1]]))
 
         occurrences = reg.pair_occurrences[most_frequent_byte_pair]
+
+        # Without dedupe, every count change is pushed straight onto the heap. With it,
+        # changed pairs are collected here and each is pushed once after the loop.
+        changed_pairs: set[tuple[int, int]] = set()
+        push = changed_pairs.add if dedupe_heap_pushes else reg._push_pair_to_heap
 
         for left_node in occurrences:
             if not TokenSequenceRegister.is_valid_occurrence_handle(left_node, most_frequent_byte_pair):
@@ -625,11 +680,11 @@ def train_fast(
             if x_node.symbol_id is not None:
                 pair_xa = (x_node.symbol_id, left_node.symbol_id)
                 reg.pair_counts[pair_xa] -= w
-                reg._push_pair_to_heap(pair_xa)
+                push(pair_xa)
             if y_node.symbol_id is not None:
                 pair_by = (right_node.symbol_id, y_node.symbol_id)
                 reg.pair_counts[pair_by] -= w
-                reg._push_pair_to_heap(pair_by)
+                push(pair_by)
 
             X, C, Y = token_seq.merge_at(left_node, new_index)
 
@@ -637,11 +692,14 @@ def train_fast(
             if X.symbol_id is not None:
                 reg.pair_counts[(X.symbol_id, C.symbol_id)] += w
                 reg.pair_occurrences[(X.symbol_id, C.symbol_id)].append(X)
-                reg._push_pair_to_heap((X.symbol_id, C.symbol_id))
+                push((X.symbol_id, C.symbol_id))
             if Y.symbol_id is not None:
                 reg.pair_counts[(C.symbol_id, Y.symbol_id)] += w
                 reg.pair_occurrences[(C.symbol_id, Y.symbol_id)].append(C)
-                reg._push_pair_to_heap((C.symbol_id, Y.symbol_id))
+                push((C.symbol_id, Y.symbol_id))
+
+        for pair in changed_pairs:  # empty unless dedupe_heap_pushes
+            reg._push_pair_to_heap(pair)
 
         new_index += 1
         if on_merge is not None:
